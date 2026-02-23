@@ -1,129 +1,106 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
-from sqlalchemy import func
-from datetime import datetime, timedelta
+from sqlalchemy import func, extract
+from datetime import datetime
 
 from database import get_db
-from models import Transaction, Account
-from auth import get_current_user
+from models import Transaction
+from routers.auth_utils import get_current_user
 
-router = APIRouter(prefix="/insights", tags=["Insights"])
+router = APIRouter(
+    prefix="/insights",
+    tags=["Insights"]
+)
 
-
-# ===============================
-# Monthly Cashflow
-# ===============================
-@router.get("/monthly-cashflow")
-def monthly_cashflow(
+# =========================
+# 1. CASH FLOW
+# =========================
+@router.get("/cash-flow")
+def cash_flow(
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user = Depends(get_current_user)
 ):
-    results = (
-        db.query(
-            func.date_trunc("month", Transaction.txn_date).label("month"),
-            Transaction.txn_type,
-            func.sum(Transaction.amount).label("total")
-        )
-        .join(Account, Account.id == Transaction.account_id)
-        .filter(Account.user_id == current_user.id)
-        .group_by("month", Transaction.txn_type)
-        .order_by("month")
-        .all()
-    )
+    income = db.query(func.sum(Transaction.amount)).filter(
+        Transaction.txn_type == "credit"
+    ).scalar() or 0
 
-    data = {}
-    for row in results:
-        month = row.month.strftime("%Y-%m")
-        data.setdefault(month, {"income": 0, "expense": 0})
+    expense = db.query(func.sum(Transaction.amount)).filter(
+        Transaction.txn_type == "debit"
+    ).scalar() or 0
 
-        if row.txn_type == "credit":
-            data[month]["income"] += float(row.total)
-        else:
-            data[month]["expense"] += float(row.total)
-
-    return data
+    return {
+        "total_income": income,
+        "total_expense": expense,
+        "net_cash_flow": income - expense
+    }
 
 
-# ===============================
-# Spending by Category
-# ===============================
-@router.get("/spending-by-category")
-def spending_by_category(
-    db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
-):
-    results = (
-        db.query(
-            Transaction.category,
-            func.sum(Transaction.amount).label("total")
-        )
-        .join(Account, Account.id == Transaction.account_id)
-        .filter(
-            Account.user_id == current_user.id,
-            Transaction.txn_type == "debit"
-        )
-        .group_by(Transaction.category)
-        .all()
-    )
-
-    return [
-        {"category": r.category or "Other", "amount": float(r.total)}
-        for r in results
-    ]
-
-
-# ===============================
-# Top Merchants
-# ===============================
-@router.get("/top-merchants")
-def top_merchants(
-    db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
-):
-    results = (
-        db.query(
-            Transaction.merchant,
-            func.sum(Transaction.amount).label("total")
-        )
-        .join(Account, Account.id == Transaction.account_id)
-        .filter(
-            Account.user_id == current_user.id,
-            Transaction.txn_type == "debit"
-        )
-        .group_by(Transaction.merchant)
-        .order_by(func.sum(Transaction.amount).desc())
-        .limit(5)
-        .all()
-    )
-
-    return [
-        {"merchant": r.merchant or "Unknown", "amount": float(r.total)}
-        for r in results
-    ]
-
-
-# ===============================
-# Burn Rate (Last 30 Days)
-# ===============================
+# =========================
+# 2. BURN RATE (AVG MONTHLY SPEND)
+# =========================
 @router.get("/burn-rate")
 def burn_rate(
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user = Depends(get_current_user)
 ):
-    start_date = datetime.utcnow() - timedelta(days=30)
+    monthly = db.query(
+        extract("month", Transaction.created_at).label("month"),
+        func.sum(Transaction.amount).label("total")
+    ).filter(
+        Transaction.txn_type == "debit"
+    ).group_by("month").all()
 
-    total_spent = (
-        db.query(func.sum(Transaction.amount))
-        .join(Account, Account.id == Transaction.account_id)
-        .filter(
-            Account.user_id == current_user.id,
-            Transaction.txn_type == "debit",
-            Transaction.txn_date >= start_date
-        )
-        .scalar()
-        or 0
-    )
+    if not monthly:
+        return {"average_monthly_burn": 0}
 
-    return {
-        "burn_rate": round(float(total_spent) / 30, 2)
-    }
+    avg = sum(m.total for m in monthly) / len(monthly)
+    return {"average_monthly_burn": avg}
+
+
+# =========================
+# 3. TOP SPENDING CATEGORIES
+# =========================
+@router.get("/top-spending")
+def top_spending(
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_user)
+):
+    results = db.query(
+        Transaction.category,
+        func.sum(Transaction.amount).label("total")
+    ).filter(
+        Transaction.txn_type == "debit"
+    ).group_by(Transaction.category).order_by(
+        func.sum(Transaction.amount).desc()
+    ).limit(5).all()
+
+    return [
+        {"category": r.category, "amount": r.total}
+        for r in results
+    ]
+
+
+# =========================
+# 4. MONTHLY SPENDING
+# =========================
+@router.get("/monthly-spending")
+def monthly_spending(
+    db: Session = Depends(get_db),
+    current_user = Depends(get_current_user)
+):
+    results = db.query(
+        extract("year", Transaction.created_at).label("year"),
+        extract("month", Transaction.created_at).label("month"),
+        func.sum(Transaction.amount).label("total")
+    ).filter(
+        Transaction.txn_type == "debit"
+    ).group_by("year", "month").all()
+
+    return [
+        {
+            "year": int(r.year),
+            "month": int(r.month),
+            "amount": r.total
+        }
+        for r in results
+    ]

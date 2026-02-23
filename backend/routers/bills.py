@@ -1,32 +1,16 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from datetime import date, timedelta
+from datetime import datetime
 
 from database import get_db
-from models import Bill, Alert
-from schemas import BillCreate, BillUpdate, BillResponse, BillStatus
-from auth import get_current_user
-from utils.alert_helper import create_alert
+from models import Bill
+from schemas import BillCreate, BillUpdate, BillResponse
+from routers.auth_utils import get_current_user
 
 router = APIRouter(
     prefix="/bills",
     tags=["Bills"]
 )
-
-# =========================
-# HELPER FUNCTIONS
-# =========================
-def calculate_overdue(due_date, status):
-    return status != BillStatus.paid and date.today() > due_date
-
-
-def calculate_status(due_date, status):
-    if status == BillStatus.paid:
-        return BillStatus.paid
-    if date.today() > due_date:
-        return BillStatus.overdue
-    return BillStatus.upcoming
-
 
 # =========================
 # CREATE BILL
@@ -35,85 +19,56 @@ def calculate_status(due_date, status):
 def create_bill(
     bill: BillCreate,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user = Depends(get_current_user)
 ):
     new_bill = Bill(
         user_id=current_user.id,
-        biller_name=bill.biller_name,
-        due_date=bill.due_date,
-        amount_due=bill.amount_due,
-        status=BillStatus.upcoming,
-        auto_pay=bill.auto_pay
+        bill_name=bill.bill_name,
+        amount=bill.amount,
+        due_date=bill.due_date
     )
 
     db.add(new_bill)
     db.commit()
     db.refresh(new_bill)
 
-    status = calculate_status(new_bill.due_date, new_bill.status)
+    overdue = datetime.utcnow() > new_bill.due_date and not new_bill.is_paid
 
     return {
         **new_bill.__dict__,
-        "status": status,
-        "overdue": calculate_overdue(new_bill.due_date, status)
+        "overdue": overdue
     }
 
 
 # =========================
-# LIST BILLS + SAFE ALERT
+# LIST ALL BILLS
 # =========================
 @router.get("/", response_model=list[BillResponse])
 def list_bills(
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user = Depends(get_current_user)
 ):
     bills = db.query(Bill).filter(
         Bill.user_id == current_user.id
     ).all()
 
-    today_plus_3 = date.today() + timedelta(days=3)
     response = []
-
     for bill in bills:
-        current_status = calculate_status(bill.due_date, bill.status)
+        overdue = datetime.utcnow() > bill.due_date and not bill.is_paid
+        response.append({**bill.__dict__, "overdue": overdue})
 
-        # 🔔 BILL DUE ALERT (NO DUPLICATES)
-        if current_status != BillStatus.paid and bill.due_date <= today_plus_3:
-            existing_alert = db.query(Alert).filter(
-                Alert.user_id == current_user.id,
-                Alert.alert_type == "bill_due",
-                Alert.message == f"{bill.biller_name} bill due on {bill.due_date}"
-            ).first()
-
-            if not existing_alert:
-                create_alert(
-                    db=db,
-                    user_id=current_user.id,
-                    title="Bill Due Reminder",
-                    alert_type="bill_due",
-                    message=f"{bill.biller_name} bill due on {bill.due_date}",
-                    severity="info"
-                )
-
-        response.append({
-            **bill.__dict__,
-            "status": current_status,
-            "overdue": calculate_overdue(bill.due_date, current_status)
-        })
-
-    db.commit()
     return response
 
 
 # =========================
-# UPDATE BILL
+# UPDATE BILL (MARK PAID / EDIT)
 # =========================
 @router.put("/{bill_id}", response_model=BillResponse)
 def update_bill(
     bill_id: int,
     bill_data: BillUpdate,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user = Depends(get_current_user)
 ):
     bill = db.query(Bill).filter(
         Bill.id == bill_id,
@@ -123,26 +78,23 @@ def update_bill(
     if not bill:
         raise HTTPException(status_code=404, detail="Bill not found")
 
-    if bill_data.biller_name is not None:
-        bill.biller_name = bill_data.biller_name
-    if bill_data.amount_due is not None:
-        bill.amount_due = bill_data.amount_due
+    if bill_data.bill_name is not None:
+        bill.bill_name = bill_data.bill_name
+    if bill_data.amount is not None:
+        bill.amount = bill_data.amount
     if bill_data.due_date is not None:
         bill.due_date = bill_data.due_date
-    if bill_data.status is not None:
-        bill.status = bill_data.status
-    if bill_data.auto_pay is not None:
-        bill.auto_pay = bill_data.auto_pay
+    if bill_data.is_paid is not None:
+        bill.is_paid = bill_data.is_paid
 
     db.commit()
     db.refresh(bill)
 
-    status = calculate_status(bill.due_date, bill.status)
+    overdue = datetime.utcnow() > bill.due_date and not bill.is_paid
 
     return {
         **bill.__dict__,
-        "status": status,
-        "overdue": calculate_overdue(bill.due_date, status)
+        "overdue": overdue
     }
 
 
@@ -153,7 +105,7 @@ def update_bill(
 def delete_bill(
     bill_id: int,
     db: Session = Depends(get_db),
-    current_user=Depends(get_current_user)
+    current_user = Depends(get_current_user)
 ):
     bill = db.query(Bill).filter(
         Bill.id == bill_id,
@@ -163,14 +115,6 @@ def delete_bill(
     if not bill:
         raise HTTPException(status_code=404, detail="Bill not found")
 
-    # 🧹 Optional cleanup: remove related bill alerts
-    db.query(Alert).filter(
-        Alert.user_id == current_user.id,
-        Alert.alert_type == "bill_due",
-        Alert.message.contains(bill.biller_name)
-    ).delete(synchronize_session=False)
-
     db.delete(bill)
     db.commit()
-
     return {"message": "Bill deleted successfully"}
